@@ -209,12 +209,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    // Accepted only by the two notebook-mode commands; anything else fails as an unknown argument.
+    // Accepted by the two notebook-mode commands and plain inventory reporting, where it only selects
+    // the reported GPU; anything else fails as an unknown argument.
     let wsl_shared = args
         .last()
         .is_some_and(|s| installer::wsl_flag(s).is_some())
         && ((args.len() == 5 && args[0] == "run" && args[2] == "--notebooks")
-            || (matches!(args.len(), 4 | 5) && args[0] == "install-executor-user-service"));
+            || (matches!(args.len(), 4 | 5) && args[0] == "install-executor-user-service")
+            || (args.len() == 3 && matches!(args[0].as_str(), "report" | "run")));
     let wsl_gpu = if wsl_shared {
         args.pop().and_then(|s| installer::wsl_flag(&s).flatten())
     } else {
