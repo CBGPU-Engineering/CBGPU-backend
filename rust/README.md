@@ -253,3 +253,7 @@ The native helper serializes [Traitlets JSON configuration](https://traitlets.re
 parses existing literal password hashes as data, and refuses missing/ambiguous
 authentication. It replaces first-party setup logic; vendor Jupyter remains an
 external dependency, not a rewritten Python source tree.
+
+GPU 4 may live on another Docker host. Set both `CBGPU_GPU4_DOCKER_HOST`
+(`ssh://...`) and `CBGPU_GPU4_UPSTREAM` (the private `address:port` where that
+host publishes the container's 8889). GPUs 1-3 always use the local Docker socket.

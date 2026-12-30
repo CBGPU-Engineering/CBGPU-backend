@@ -1,4 +1,4 @@
-use cbgpu_gpu_gateway::public_start::{self, Control, Output, Result};
+use cbgpu_gpu_gateway::public_start::{self, Control, Native, Output, Result};
 use serde_json::{Value, json};
 use std::{net::Ipv4Addr, sync::Mutex};
 const HASH: &str = "argon2:$argon2id$v=19$m=10240,t=10,p=8$synthetic$syntheticHash";
@@ -131,4 +131,46 @@ fn authentication_is_parsed_as_data_never_executed() {
         assert!(public_start::password(value).is_err());
     }
     assert!(public_start::password(&format!("c.ServerApp.password = '{HASH}'\nc.NotebookApp.password = 'sha1:differentDifferentDifferentHash'")).is_err());
+}
+#[tokio::test]
+async fn only_gpu_four_can_use_a_remote_docker_host_and_probe_address() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap().to_string();
+    let host = Some("ssh://synthetic".to_owned());
+    let container: Ipv4Addr = "192.0.2.1".parse().unwrap();
+
+    let remote = Native::for_gpu(
+        "/usr/bin/env".into(),
+        4,
+        host.clone(),
+        Some(upstream.clone()),
+    )
+    .unwrap();
+    assert!(remote.listening(container).await);
+    let environment = remote.command(vec![], None).await.unwrap().bytes;
+    assert!(
+        String::from_utf8(environment)
+            .unwrap()
+            .contains("DOCKER_HOST=ssh://synthetic\n")
+    );
+
+    let local = Native::for_gpu("/usr/bin/env".into(), 1, host.clone(), Some(upstream)).unwrap();
+    assert!(!local.listening(container).await);
+    let environment = local.command(vec![], None).await.unwrap().bytes;
+    assert!(
+        String::from_utf8(environment)
+            .unwrap()
+            .contains("DOCKER_HOST=unix:///var/run/docker.sock\n")
+    );
+
+    assert!(Native::for_gpu("/usr/bin/env".into(), 4, host, None).is_err());
+    assert!(
+        Native::for_gpu(
+            "/usr/bin/env".into(),
+            4,
+            Some("tcp://synthetic:2375".into()),
+            Some("127.0.0.1:1".into())
+        )
+        .is_err()
+    );
 }
