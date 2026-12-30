@@ -9,7 +9,7 @@ pub async fn open(http: &reqwest::Client, container: &str) -> Result<Pipe, Error
     if container.len() != 64 || !container.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("CONTAINER_OWNERSHIP_MISMATCH");
     }
-    let response=http.post(format!("http://localhost/v1.43/containers/{container}/exec")).json(&json!({"AttachStdin":true,"AttachStdout":true,"AttachStderr":true,"Tty":false,"Privileged":false,"User":"1000:100","Cmd":["/usr/local/bin/cbgpu-node-proxy","__notebook-stdio"]})).send().await.map_err(|_|"DOCKER_UNAVAILABLE")?;
+    let response=http.post(format!("http://localhost/v1.44/containers/{container}/exec")).json(&json!({"AttachStdin":true,"AttachStdout":true,"AttachStderr":true,"Tty":false,"Privileged":false,"User":"1000:100","Cmd":["/usr/local/bin/cbgpu-node-proxy","__notebook-stdio"]})).send().await.map_err(|_|"DOCKER_UNAVAILABLE")?;
     if !response.status().is_success() {
         return Err("DOCKER_FAILED");
     }
@@ -23,7 +23,7 @@ pub async fn open(http: &reqwest::Client, container: &str) -> Result<Pipe, Error
         .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or("DOCKER_FAILED")?;
     let response = http
-        .post(format!("http://localhost/v1.43/exec/{id}/start"))
+        .post(format!("http://localhost/v1.44/exec/{id}/start"))
         .header("Connection", "Upgrade")
         .header("Upgrade", "tcp")
         .json(&json!({"Detach":false,"Tty":false}))

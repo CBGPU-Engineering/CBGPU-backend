@@ -44,7 +44,25 @@ fn stdout(bytes: &[u8]) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
-pub async fn run(docker: &impl Docker, node: &str, image: &str, gpu: &str) -> Result<()> {
+/// `shared` carries this node's whole inventory when the operator accepted WSL shared visibility.
+fn passthrough_ok(uuids: &[&str], gpu: &str, shared: Option<&[String]>) -> bool {
+    match shared {
+        None => uuids.len() == 1 && uuids[0].eq_ignore_ascii_case(gpu),
+        Some(known) => {
+            uuids.iter().any(|u| u.eq_ignore_ascii_case(gpu))
+                && uuids
+                    .iter()
+                    .all(|u| known.iter().any(|k| k.eq_ignore_ascii_case(u)))
+        }
+    }
+}
+pub async fn run(
+    docker: &impl Docker,
+    node: &str,
+    image: &str,
+    gpu: &str,
+    shared: Option<&[String]>,
+) -> Result<()> {
     if !valid_hardware_uuid(gpu) {
         return Err("GPU_PROBE_FAILED");
     }
@@ -105,7 +123,7 @@ pub async fn run(docker: &impl Docker, node: &str, image: &str, gpu: &str) -> Re
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>();
-        if uuids.len() != 1 || !uuids[0].eq_ignore_ascii_case(gpu) {
+        if !passthrough_ok(&uuids, gpu, shared) {
             return Err("GPU_PASSTHROUGH_MISMATCH");
         }
         Ok::<(), Error>(())
@@ -242,7 +260,7 @@ mod tests {
             calls: Mutex::new(vec![]),
             output: format!("{GPU}\n"),
         };
-        run(&f, NODE, IMAGE, GPU).await.unwrap();
+        run(&f, NODE, IMAGE, GPU, None).await.unwrap();
         assert!(f.current.lock().unwrap().is_none());
         assert_eq!(
             f.calls
@@ -262,10 +280,39 @@ mod tests {
             output: "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n".into(),
         };
         assert_eq!(
-            run(&f, NODE, IMAGE, GPU).await.unwrap_err(),
+            run(&f, NODE, IMAGE, GPU, None).await.unwrap_err(),
             "GPU_PASSTHROUGH_MISMATCH"
         );
         assert!(f.current.lock().unwrap().is_none());
+    }
+    #[tokio::test]
+    async fn every_visible_gpu_is_accepted_only_with_explicit_shared_visibility() {
+        const OTHER: &str = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let fake = |output: String| Fake {
+            current: Mutex::new(None),
+            calls: Mutex::new(vec![]),
+            output,
+        };
+        let both = format!("{OTHER}\n{GPU}\n");
+        let host = [OTHER.to_owned(), GPU.to_owned()];
+        assert_eq!(
+            run(&fake(both.clone()), NODE, IMAGE, GPU, None).await,
+            Err("GPU_PASSTHROUGH_MISMATCH")
+        );
+        run(&fake(both.clone()), NODE, IMAGE, GPU, Some(&host))
+            .await
+            .unwrap();
+        // The reserved GPU must be present, and nothing outside this node's inventory may appear.
+        for (output, known) in [
+            (format!("{OTHER}\n"), &host[..]),
+            (String::new(), &host[..]),
+            (both, &host[1..]),
+        ] {
+            assert_eq!(
+                run(&fake(output), NODE, IMAGE, GPU, Some(known)).await,
+                Err("GPU_PASSTHROUGH_MISMATCH")
+            );
+        }
     }
     #[tokio::test]
     async fn foreign_container_is_never_stopped_or_deleted() {
@@ -277,7 +324,7 @@ mod tests {
             output: GPU.into(),
         };
         assert_eq!(
-            run(&f, NODE, IMAGE, GPU).await.unwrap_err(),
+            run(&f, NODE, IMAGE, GPU, None).await.unwrap_err(),
             "CONTAINER_OWNERSHIP_MISMATCH"
         );
         assert!(

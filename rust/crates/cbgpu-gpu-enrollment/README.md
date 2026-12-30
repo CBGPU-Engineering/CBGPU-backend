@@ -183,3 +183,30 @@ exact stored Auth session, job, booking, node version and fresh authority on eac
 HTTP request and WebSocket heartbeat. No JWT is stored in a job, URL or cookie
 grant record. This is a source candidate until the paired node executor and relay
 are exercised together; registry ONLINE alone still proves no notebook service.
+
+## WSL2 hosts with several GPUs (explicit opt-in)
+
+Docker on WSL2 exposes every GPU to every GPU container, whatever device was
+requested, so the normal single-GPU passthrough check correctly fails there. An
+operator can accept that limitation for one host:
+
+```text
+node-agent install-executor-user-service <identity> <policy> [--apply] --wsl-shared-visibility
+node-agent run <identity> --notebooks <policy> --wsl-shared-visibility
+```
+
+The flag is refused on hosts without `/dev/dxg` and changes nothing when omitted.
+With it, the probe requires the reserved GPU to be visible and rejects GPUs outside
+the node inventory, and the notebook receives `CUDA_VISIBLE_DEVICES=<reserved UUID>`.
+
+**This is cooperative assignment, not isolation.** A tenant can unset the variable
+and use another tenant's GPU, exhausting its memory or slowing it down. Use native
+Ubuntu when concurrent tenants must be isolated. The registry is not told that a
+node runs in this mode.
+
+Windows processes are absent from the WSL process list, so a new notebook is also
+refused with `GPU_BUSY` while its GPU already has more than 4 GiB in use. Windows
+workloads started later are not detected or stopped.
+
+Notebook mode uses Docker API 1.44 and therefore needs Docker Engine 25 or newer;
+Docker 29 rejects the previously used API 1.43.

@@ -326,7 +326,7 @@ async fn production_sandbox_env_token_and_startup_are_verified_on_pinned_image()
             .no_proxy()
             .build()
             .unwrap()
-            .post(format!("http://localhost/v1.43/containers/{id}/start"))
+            .post(format!("http://localhost/v1.44/containers/{id}/start"))
             .send()
             .await
             .unwrap();
@@ -362,4 +362,34 @@ async fn production_sandbox_env_token_and_startup_are_verified_on_pinned_image()
     std::fs::write(root.join("PASSED.json"), report.to_string()).unwrap();
     println!("Bounded production-spec CPU startup PASSED; no physical GPU was requested.");
     drop(guard);
+}
+#[tokio::test]
+#[ignore = "Runs the read-only nvidia-smi probe on this host's real GPUs; requires a multi-GPU WSL2 host"]
+async fn wsl_probe_passes_only_with_shared_visibility() {
+    let image = std::env::var("CBGPU_WSL_PROBE_IMAGE").expect("Local image digest required");
+    let out = std::process::Command::new(cbgpu_gpu_enrollment::nvidia_path::trusted().unwrap())
+        .args(["--query-gpu=uuid", "--format=csv,noheader"])
+        .output()
+        .unwrap();
+    let gpus = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| l.trim().to_owned())
+        .collect::<Vec<_>>();
+    assert!(gpus.len() > 1);
+    let d = LocalDocker::open().unwrap();
+    for gpu in &gpus {
+        // A fresh node ID keeps the probe container name unique to this run.
+        assert_eq!(
+            notebook_gpu_probe::run(&d, &uuid(), &image, gpu, None).await,
+            Err("GPU_PASSTHROUGH_MISMATCH")
+        );
+        notebook_gpu_probe::run(&d, &uuid(), &image, gpu, Some(&gpus))
+            .await
+            .unwrap();
+        println!(
+            "{gpu}: {} MiB in use",
+            d.gpu_memory_used_mib(gpu).await.unwrap()
+        );
+    }
 }

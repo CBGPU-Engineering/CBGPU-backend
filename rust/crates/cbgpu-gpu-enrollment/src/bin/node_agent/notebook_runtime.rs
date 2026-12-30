@@ -13,6 +13,7 @@ pub async fn run(
     node: &str,
     version: i64,
     key: SigningKey,
+    wsl_shared: bool,
 ) -> Result<(), &'static str> {
     let policy = Policy::read(policy_path)?;
     let server_key = policy.server_public_key.clone();
@@ -22,12 +23,18 @@ pub async fn run(
         .ok_or("PRIVATE_FILE_INVALID")?
         .join("notebook-runtime-v3")
         .join(node);
-    let executor = Arc::new(Executor::open(
-        Arc::new(LocalDocker::open()?),
-        &root,
-        node,
-        &image,
-    )?);
+    let mut executor = Executor::open(Arc::new(LocalDocker::open()?), &root, node, &image)?;
+    if wsl_shared {
+        // Never relax the single-GPU check on a host that can enforce it.
+        if !Path::new("/dev/dxg").exists() {
+            return Err("UNSUPPORTED_PLATFORM");
+        }
+        eprintln!(
+            "WSL shared visibility: every notebook can reach every GPU on this host; reservations are cooperative, not isolated."
+        );
+        executor = executor.with_wsl_shared_visibility();
+    }
+    let executor = Arc::new(executor);
     let _executor_lock = super::installer::executor_lock(&root)?;
     let journal = identity.with_extension("notebook-control-v3.json");
     let mut client = Client::open(

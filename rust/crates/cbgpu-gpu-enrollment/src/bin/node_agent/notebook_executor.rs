@@ -39,6 +39,10 @@ pub trait Docker: Send + Sync {
         job: &str,
     ) -> impl Future<Output = Result<bool>> + Send;
     fn gpu_processes(&self) -> impl Future<Output = Result<Vec<GpuProcess>>> + Send;
+    /// Whole-device usage. On WSL this is the only signal for Windows-side GPU users.
+    fn gpu_memory_used_mib(&self, _gpu: &str) -> impl Future<Output = Result<u64>> + Send {
+        async { Err("NVIDIA_UNAVAILABLE") }
+    }
 
     fn request(
         &self,
@@ -78,7 +82,7 @@ impl Docker for LocalDocker {
         let mut response = self
             .http
             .get(format!(
-                "http://localhost/v1.43/containers/{container}/logs?stdout=true&stderr=false"
+                "http://localhost/v1.44/containers/{container}/logs?stdout=true&stderr=false"
             ))
             .send()
             .await
@@ -177,6 +181,37 @@ impl Docker for LocalDocker {
             })
             .collect()
     }
+    async fn gpu_memory_used_mib(&self, gpu: &str) -> Result<u64> {
+        if !valid_hardware_uuid(gpu) {
+            return Err("NVIDIA_UNAVAILABLE");
+        }
+        let child = tokio::process::Command::new(cbgpu_gpu_enrollment::nvidia_path::trusted()?)
+            .args([
+                "--query-gpu=uuid,memory.used",
+                "--format=csv,noheader,nounits",
+            ])
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| "NVIDIA_UNAVAILABLE")?;
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait_with_output())
+            .await
+            .map_err(|_| "NVIDIA_UNAVAILABLE")?
+            .map_err(|_| "NVIDIA_UNAVAILABLE")?;
+        if !out.status.success() || out.stdout.len() > 16384 {
+            return Err("NVIDIA_UNAVAILABLE");
+        }
+        std::str::from_utf8(&out.stdout)
+            .map_err(|_| "NVIDIA_UNAVAILABLE")?
+            .lines()
+            .filter_map(|l| l.split_once(','))
+            .find(|(uuid, _)| uuid.trim().eq_ignore_ascii_case(gpu))
+            .and_then(|(_, used)| used.trim().parse().ok())
+            .ok_or("NVIDIA_UNAVAILABLE")
+    }
     async fn request(
         &self,
         method: reqwest::Method,
@@ -185,7 +220,7 @@ impl Docker for LocalDocker {
     ) -> Result<Option<Value>> {
         let mut req = self
             .http
-            .request(method, format!("http://localhost/v1.43{path}"));
+            .request(method, format!("http://localhost/v1.44{path}"));
         if let Some(body) = body {
             req = req.json(&body)
         }
@@ -228,6 +263,19 @@ pub struct Executor<D: Docker> {
     hardware_lock_root: PathBuf,
     proxy_sha: String,
     proven_gpus: Mutex<std::collections::BTreeSet<String>>,
+    wsl_shared: bool,
+}
+/// Desktop compositing alone holds up to ~2 GiB on WSL hosts; anything above this is a real user.
+const WSL_IDLE_MEMORY_MIB: u64 = 4096;
+/// WSL reports the PID seen inside the container, so translate host PIDs to their innermost PID.
+fn innermost_pid(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("NSpid:"))?
+        .split_whitespace()
+        .last()?
+        .parse()
+        .ok()
 }
 fn uuid(v: &str) -> bool {
     v.len() == 36
@@ -380,7 +428,15 @@ impl<D: Docker> Executor<D> {
             hardware_lock_root: PathBuf::from("/dev/shm"),
             proxy_sha: stage_proxy(root)?,
             proven_gpus: Mutex::new(std::collections::BTreeSet::new()),
+            wsl_shared: false,
         })
+    }
+    /// Operator opt-in for WSL2, where Docker exposes every GPU to every GPU container.
+    /// The reserved GPU is selected through CUDA_VISIBLE_DEVICES, which a tenant can override:
+    /// this is cooperative assignment, not isolation between concurrent tenants.
+    pub fn with_wsl_shared_visibility(mut self) -> Self {
+        self.wsl_shared = true;
+        self
     }
     fn operation(&self, job: &str) -> Result<Arc<tokio::sync::Mutex<()>>> {
         if !uuid(job) {
@@ -551,9 +607,14 @@ impl<D: Docker> Executor<D> {
             );
             self.lock_hardware(&spec)?;
             self.assert_gpu_free(&spec).await?;
-            let proof =
-                super::notebook_gpu_probe::run(self.docker.as_ref(), &self.node, &self.image, gpu)
-                    .await;
+            let proof = super::notebook_gpu_probe::run(
+                self.docker.as_ref(),
+                &self.node,
+                &self.image,
+                gpu,
+                self.wsl_shared.then_some(hardware),
+            )
+            .await;
             if proof.is_ok() {
                 self.unlock_hardware(&spec.job_id)?;
                 self.proven_gpus
@@ -692,12 +753,20 @@ impl<D: Docker> Executor<D> {
                     .filter(|p| p.len() <= 4096)
                     .ok_or("DOCKER_FAILED")?
                 {
-                    owned_pids.insert(
-                        p[index]
-                            .as_str()
-                            .and_then(|p| p.parse::<u32>().ok())
-                            .ok_or("DOCKER_FAILED")?,
-                    );
+                    let pid = p[index]
+                        .as_str()
+                        .and_then(|p| p.parse::<u32>().ok())
+                        .ok_or("DOCKER_FAILED")?;
+                    if !self.wsl_shared {
+                        owned_pids.insert(pid);
+                    } else if let Some(inner) =
+                        std::fs::read_to_string(format!("/proc/{pid}/status"))
+                            .ok()
+                            .and_then(|s| innermost_pid(&s))
+                    {
+                        // A process that already exited needs no entry.
+                        owned_pids.insert(inner);
+                    }
                 }
                 continue;
             }
@@ -735,6 +804,13 @@ impl<D: Docker> Executor<D> {
             .await?
             .iter()
             .any(|p| p.uuid.eq_ignore_ascii_case(&s.hardware_uuid) && !owned_pids.contains(&p.pid))
+        {
+            return Err("GPU_BUSY");
+        }
+        // Windows processes never appear in the WSL process list; only device memory shows them.
+        if self.wsl_shared
+            && owned_pids.is_empty()
+            && self.docker.gpu_memory_used_mib(&s.hardware_uuid).await? > WSL_IDLE_MEMORY_MIB
         {
             return Err("GPU_BUSY");
         }
@@ -816,7 +892,13 @@ impl<D: Docker> Executor<D> {
         };
         let mut existing = self.inspect(&e).await?;
         if existing.is_none() {
-            let body = sandbox(s, &e.token, now, &self.proxy_path(&e.proxy_sha)?);
+            let mut body = sandbox(s, &e.token, now, &self.proxy_path(&e.proxy_sha)?);
+            if self.wsl_shared {
+                body["Env"]
+                    .as_array_mut()
+                    .ok_or("DOCKER_FAILED")?
+                    .push(json!(format!("CUDA_VISIBLE_DEVICES={}", s.hardware_uuid)));
+            }
             let made = self
                 .docker
                 .request(
@@ -1206,4 +1288,14 @@ pub fn sandbox_for_cpu_fixture(s: &NotebookSpec, token: &str, now: i64, proxy: &
 }
 fn sandbox(s: &NotebookSpec, token: &str, now: i64, proxy: &Path) -> Value {
     json!({"Image":s.image_digest,"Labels":labels(s),"User":"1000:100","Entrypoint":["/usr/bin/timeout"],"Cmd":["--signal=TERM","--kill-after=10",format!("{}s",s.deadline-now),"/opt/conda/bin/jupyter","lab","--ServerApp.ip=0.0.0.0","--ServerApp.port=8888","--ServerApp.port_retries=0","--no-browser","--ServerApp.root_dir=/workspace","--ServerApp.allow_remote_access=True","--ServerApp.open_browser=False","--ServerApp.show_banner=False","--Application.log_level=WARN",format!("--ServerApp.base_url=/notebooks/{}/",s.job_id)],"Env":[format!("JUPYTER_TOKEN={token}"),"HOME=/tmp/home","JUPYTER_RUNTIME_DIR=/tmp/runtime","JUPYTER_CONFIG_DIR=/tmp/config","NVIDIA_REQUIRE_CUDA=cuda>=12.8","NVIDIA_DISABLE_REQUIRE=false","IPYTHONDIR=/tmp/ipython","MPLCONFIGDIR=/tmp/matplotlib"],"WorkingDir":"/workspace","ExposedPorts":{"8888/tcp":{}},"HostConfig":{"ReadonlyRootfs":true,"Privileged":false,"CapDrop":["ALL"],"SecurityOpt":["no-new-privileges:true"],"Memory":s.limits.memory_bytes,"MemorySwap":s.limits.memory_bytes,"NanoCpus":u64::from(s.limits.cpu_millis)*1000000,"PidsLimit":s.limits.pids,"ShmSize":67108864,"Tmpfs":{"/workspace":format!("rw,nosuid,nodev,mode=700,uid=1000,gid=100,size={}",s.limits.tmpfs_bytes),"/tmp":"rw,nosuid,nodev,mode=1777,size=134217728"},"Mounts":[{"Type":"bind","Source":proxy,"Target":"/usr/local/bin/cbgpu-node-proxy","ReadOnly":true,"BindOptions":{"Propagation":"rprivate"}}],"NetworkMode":"none","PublishAllPorts":false,"DeviceRequests":[{"Driver":"nvidia","DeviceIDs":[s.hardware_uuid],"Capabilities":[["gpu"]]}],"LogConfig":{"Type":"local","Config":{"max-size":"1m","max-file":"1","compress":"false"}},"RestartPolicy":{"Name":"no"}}})
+}
+#[cfg(test)]
+mod wsl_tests {
+    use super::innermost_pid;
+    #[test]
+    fn container_pid_is_the_innermost_namespace_pid() {
+        assert_eq!(innermost_pid("Name:\tprobe\nNSpid:\t545629\t1\n"), Some(1));
+        assert_eq!(innermost_pid("NSpid:\t42\n"), Some(42));
+        assert_eq!(innermost_pid("Name:\tprobe\n"), None);
+    }
 }
