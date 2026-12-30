@@ -6,6 +6,7 @@ use super::{
 };
 use ed25519_dalek::SigningKey;
 use std::{path::Path, sync::Arc};
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     identity: &Path,
     policy_path: &Path,
@@ -14,6 +15,7 @@ pub async fn run(
     version: i64,
     key: SigningKey,
     wsl_shared: bool,
+    wsl_gpu: Option<String>,
 ) -> Result<(), &'static str> {
     let policy = Policy::read(policy_path)?;
     let server_key = policy.server_public_key.clone();
@@ -32,7 +34,13 @@ pub async fn run(
         eprintln!(
             "WSL shared visibility: every notebook can reach every GPU on this host; reservations are cooperative, not isolated."
         );
-        executor = executor.with_wsl_shared_visibility();
+        let host = super::collect(None)
+            .map_err(|_| "NVIDIA_UNAVAILABLE")?
+            .gpus
+            .into_iter()
+            .filter_map(|g| g.hardware_uuid)
+            .collect();
+        executor = executor.with_wsl_shared_visibility(host);
     }
     let executor = Arc::new(executor);
     let _executor_lock = super::installer::executor_lock(&root)?;
@@ -85,7 +93,7 @@ pub async fn run(
         let mut interval=tokio::time::interval(std::time::Duration::from_secs(10));
         loop {
             interval.tick().await;
-            let hardware=super::collect().map_err(|_|"NVIDIA_UNAVAILABLE")?.gpus.into_iter().filter_map(|g|g.hardware_uuid).collect();
+            let hardware=super::collect(wsl_gpu.as_deref()).map_err(|_|"NVIDIA_UNAVAILABLE")?.gpus.into_iter().filter_map(|g|g.hardware_uuid).collect();
             if client.capabilities(hardware).await.is_err(){
                 eprintln!("Notebook capability preflight unavailable; execution remains unadvertised and local fences continue.");
                 continue;

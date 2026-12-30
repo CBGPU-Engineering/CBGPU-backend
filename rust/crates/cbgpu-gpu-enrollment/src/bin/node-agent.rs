@@ -134,7 +134,8 @@ fn endpoint(value: &str) -> Result<String, Box<dyn std::error::Error>> {
     }
     Ok(value.trim_end_matches('/').into())
 }
-fn collect() -> Result<Health, Box<dyn std::error::Error>> {
+/// `only` limits what this node offers; the other GPUs stay with the host operator and are never reported.
+fn collect(only: Option<&str>) -> Result<Health, Box<dyn std::error::Error>> {
     let output = std::process::Command::new(cbgpu_gpu_enrollment::nvidia_path::trusted()?)
         .args([
             "--query-gpu=index,name,memory.total,memory.used,utilization.gpu,uuid",
@@ -159,6 +160,16 @@ fn collect() -> Result<Health, Box<dyn std::error::Error>> {
             memory_used_mib: p[3].parse()?,
             utilization_percent: p[4].parse()?,
         });
+    }
+    if let Some(only) = only {
+        gpus.retain(|g: &GpuHealth| {
+            g.hardware_uuid
+                .as_deref()
+                .is_some_and(|u| u.eq_ignore_ascii_case(only))
+        });
+        if gpus.is_empty() {
+            return Err("Selected GPU is not present; nothing reported".into());
+        }
     }
     Ok(Health {
         agent_version: env!("CARGO_PKG_VERSION").into(),
@@ -199,12 +210,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     // Accepted only by the two notebook-mode commands; anything else fails as an unknown argument.
-    let wsl_shared = args.last().is_some_and(|s| s == "--wsl-shared-visibility")
+    let wsl_shared = args
+        .last()
+        .is_some_and(|s| installer::wsl_flag(s).is_some())
         && ((args.len() == 5 && args[0] == "run" && args[2] == "--notebooks")
             || (matches!(args.len(), 4 | 5) && args[0] == "install-executor-user-service"));
-    if wsl_shared {
-        args.pop();
-    }
+    let wsl_gpu = if wsl_shared {
+        args.pop().and_then(|s| installer::wsl_flag(&s).flatten())
+    } else {
+        None
+    };
     let mut install_after_setup = false;
     let mut notebook_setup_policy: Option<std::path::PathBuf> = None;
     if args.first().is_some_and(|s| s == "setup") {
@@ -285,7 +300,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Path::new(&args[2]),
         )?;
         if wsl_shared {
-            installer::allow_wsl_shared(&mut plan)?;
+            installer::allow_wsl_shared(&mut plan, wsl_gpu.as_deref())?;
             println!(
                 "WSL shared visibility requested: notebooks on this host can reach every GPU; reservations are cooperative, not isolated."
             );
@@ -429,6 +444,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let node = identity.node_id.clone();
                     let version = identity.credential_version;
                     let notebook_key = key.clone();
+                    let notebook_gpu = wsl_gpu.clone();
                     notebook_task = Some(tokio::spawn(async move {
                         if notebook_runtime::run(
                             &identity_path,
@@ -438,6 +454,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             version,
                             notebook_key,
                             wsl_shared,
+                            notebook_gpu,
                         )
                         .await
                         .is_err()
@@ -478,7 +495,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .duration_since(UNIX_EPOCH)?
                         .as_secs()
                         .try_into()?,
-                    health: collect()?,
+                    health: collect(wsl_gpu.as_deref())?,
                 };
                 if !cbgpu_gpu_enrollment::validate_report(&report) {
                     return Err("Unsupported GPU inventory; no report sent".into());

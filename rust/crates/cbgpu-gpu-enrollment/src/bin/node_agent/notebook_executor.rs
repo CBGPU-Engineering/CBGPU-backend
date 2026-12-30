@@ -263,7 +263,8 @@ pub struct Executor<D: Docker> {
     hardware_lock_root: PathBuf,
     proxy_sha: String,
     proven_gpus: Mutex<std::collections::BTreeSet<String>>,
-    wsl_shared: bool,
+    /// Every GPU on an opted-in WSL host, including ones this node does not offer.
+    wsl_host: Option<Vec<String>>,
 }
 /// Desktop compositing alone holds up to ~2 GiB on WSL hosts; anything above this is a real user.
 const WSL_IDLE_MEMORY_MIB: u64 = 4096;
@@ -276,6 +277,23 @@ fn innermost_pid(status: &str) -> Option<u32> {
         .last()?
         .parse()
         .ok()
+}
+/// WSL gives every container all GPUs, so a container's own CUDA selection is the only sign of which
+/// one it uses. Trust it only when it names full UUIDs and none of them is the reserved GPU; the
+/// device memory check still applies afterwards.
+fn selects_other_gpus(container: &Value, gpu: &str) -> bool {
+    let Some(env) = container["Config"]["Env"].as_array() else {
+        return false;
+    };
+    let mut selections = env
+        .iter()
+        .filter_map(|v| v.as_str()?.strip_prefix("CUDA_VISIBLE_DEVICES="));
+    match (selections.next(), selections.next()) {
+        (Some(selected), None) => selected
+            .split(',')
+            .all(|id| valid_hardware_uuid(id) && !id.eq_ignore_ascii_case(gpu)),
+        _ => false,
+    }
 }
 fn uuid(v: &str) -> bool {
     v.len() == 36
@@ -428,14 +446,14 @@ impl<D: Docker> Executor<D> {
             hardware_lock_root: PathBuf::from("/dev/shm"),
             proxy_sha: stage_proxy(root)?,
             proven_gpus: Mutex::new(std::collections::BTreeSet::new()),
-            wsl_shared: false,
+            wsl_host: None,
         })
     }
     /// Operator opt-in for WSL2, where Docker exposes every GPU to every GPU container.
     /// The reserved GPU is selected through CUDA_VISIBLE_DEVICES, which a tenant can override:
     /// this is cooperative assignment, not isolation between concurrent tenants.
-    pub fn with_wsl_shared_visibility(mut self) -> Self {
-        self.wsl_shared = true;
+    pub fn with_wsl_shared_visibility(mut self, host: Vec<String>) -> Self {
+        self.wsl_host = Some(host);
         self
     }
     fn operation(&self, job: &str) -> Result<Arc<tokio::sync::Mutex<()>>> {
@@ -612,7 +630,7 @@ impl<D: Docker> Executor<D> {
                 &self.node,
                 &self.image,
                 gpu,
-                self.wsl_shared.then_some(hardware),
+                self.wsl_host.as_deref(),
             )
             .await;
             if proof.is_ok() {
@@ -757,7 +775,7 @@ impl<D: Docker> Executor<D> {
                         .as_str()
                         .and_then(|p| p.parse::<u32>().ok())
                         .ok_or("DOCKER_FAILED")?;
-                    if !self.wsl_shared {
+                    if self.wsl_host.is_none() {
                         owned_pids.insert(pid);
                     } else if let Some(inner) =
                         std::fs::read_to_string(format!("/proc/{pid}/status"))
@@ -768,6 +786,9 @@ impl<D: Docker> Executor<D> {
                         owned_pids.insert(inner);
                     }
                 }
+                continue;
+            }
+            if self.wsl_host.is_some() && selects_other_gpus(&v, &s.hardware_uuid) {
                 continue;
             }
             let requested = v["HostConfig"]["DeviceRequests"]
@@ -808,7 +829,7 @@ impl<D: Docker> Executor<D> {
             return Err("GPU_BUSY");
         }
         // Windows processes never appear in the WSL process list; only device memory shows them.
-        if self.wsl_shared
+        if self.wsl_host.is_some()
             && owned_pids.is_empty()
             && self.docker.gpu_memory_used_mib(&s.hardware_uuid).await? > WSL_IDLE_MEMORY_MIB
         {
@@ -893,7 +914,7 @@ impl<D: Docker> Executor<D> {
         let mut existing = self.inspect(&e).await?;
         if existing.is_none() {
             let mut body = sandbox(s, &e.token, now, &self.proxy_path(&e.proxy_sha)?);
-            if self.wsl_shared {
+            if self.wsl_host.is_some() {
                 body["Env"]
                     .as_array_mut()
                     .ok_or("DOCKER_FAILED")?
@@ -1291,7 +1312,34 @@ fn sandbox(s: &NotebookSpec, token: &str, now: i64, proxy: &Path) -> Value {
 }
 #[cfg(test)]
 mod wsl_tests {
-    use super::innermost_pid;
+    use super::{innermost_pid, selects_other_gpus};
+    use serde_json::json;
+    #[test]
+    fn only_an_exact_other_gpu_selection_frees_the_reserved_gpu() {
+        const GPU: &str = "GPU-11111111-2222-3333-4444-555555555555";
+        const OTHER: &str = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let check = |env: &[String]| selects_other_gpus(&json!({"Config":{"Env":env}}), GPU);
+        assert!(check(&[format!("CUDA_VISIBLE_DEVICES={OTHER}")]));
+        for value in [
+            GPU.to_owned(),
+            GPU.to_lowercase(),
+            format!("{OTHER},{GPU}"),
+            "0".into(),
+            "all".into(),
+            String::new(),
+        ] {
+            assert!(
+                !check(&[format!("CUDA_VISIBLE_DEVICES={value}")]),
+                "{value}"
+            );
+        }
+        assert!(!check(&[]));
+        // Conflicting declarations are ambiguous.
+        assert!(!check(&[
+            format!("CUDA_VISIBLE_DEVICES={OTHER}"),
+            format!("CUDA_VISIBLE_DEVICES={GPU}"),
+        ]));
+    }
     #[test]
     fn container_pid_is_the_innermost_namespace_pid() {
         assert_eq!(innermost_pid("Name:\tprobe\nNSpid:\t545629\t1\n"), Some(1));
