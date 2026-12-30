@@ -1,6 +1,12 @@
 //! Native, explicit additional notebook preparation; never restarts containers or kernels.
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, net::Ipv4Addr, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    collections::BTreeSet,
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    process::Stdio,
+    time::Duration,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 pub type Result<T> = std::result::Result<T, &'static str>;
 #[derive(Debug)]
@@ -15,6 +21,29 @@ pub trait Control: Send + Sync {
 }
 pub struct Native {
     pub docker: PathBuf,
+    /// Set only for a GPU on another machine: its Docker host and published 8889.
+    remote: Option<(String, SocketAddr)>,
+}
+impl Native {
+    pub fn for_gpu(
+        docker: PathBuf,
+        number: u8,
+        remote_host: Option<String>,
+        remote_upstream: Option<String>,
+    ) -> Result<Self> {
+        let remote = match (number, remote_host, remote_upstream) {
+            (4, Some(host), Some(upstream)) if host.starts_with("ssh://") => Some((
+                host,
+                upstream
+                    .parse()
+                    .map_err(|_| "Invalid remote notebook address")?,
+            )),
+            (4, None, None) => None,
+            (4, _, _) => return Err("Remote GPU needs an ssh:// Docker host and address"),
+            _ => None,
+        };
+        Ok(Self { docker, remote })
+    }
 }
 #[async_trait::async_trait]
 impl Control for Native {
@@ -26,7 +55,12 @@ impl Control for Native {
             .args(args)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("DOCKER_HOST", "unix:///var/run/docker.sock")
+            .env(
+                "DOCKER_HOST",
+                self.remote
+                    .as_ref()
+                    .map_or("unix:///var/run/docker.sock", |(host, _)| host),
+            )
             .stdin(if input.is_some() {
                 Stdio::piped()
             } else {
@@ -85,8 +119,12 @@ impl Control for Native {
     async fn listening(&self, ip: Ipv4Addr) -> bool {
         matches!(
             tokio::time::timeout(
-                Duration::from_millis(300),
-                tokio::net::TcpStream::connect((ip, 8889))
+                Duration::from_millis(if self.remote.is_some() { 2000 } else { 300 }),
+                tokio::net::TcpStream::connect(
+                    self.remote
+                        .as_ref()
+                        .map_or(SocketAddr::from((ip, 8889)), |(_, upstream)| *upstream)
+                )
             )
             .await,
             Ok(Ok(_))

@@ -21,9 +21,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let report = prepare(
         number,
         args.get(1).is_some(),
-        &Native {
-            docker: "/usr/bin/docker".into(),
-        },
+        &Native::for_gpu(
+            "/usr/bin/docker".into(),
+            number,
+            std::env::var("CBGPU_GPU4_DOCKER_HOST").ok(),
+            std::env::var("CBGPU_GPU4_UPSTREAM").ok(),
+        )
+        .map_err(std::io::Error::other)?,
     )
     .await
     .map_err(std::io::Error::other)?;
