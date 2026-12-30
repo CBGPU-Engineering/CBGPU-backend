@@ -203,6 +203,16 @@ pub fn executor_plan(
         );
     Ok(plan)
 }
+/// Adds the explicit WSL opt-in to a notebook unit only.
+pub fn allow_wsl_shared(plan: &mut Plan) -> Result<()> {
+    if plan.service != "cbgpu-node-executor.service" {
+        return Err("WSL shared visibility applies to notebook mode only".into());
+    }
+    plan.text = plan
+        .text
+        .replacen("\nRestart=", " --wsl-shared-visibility\nRestart=", 1);
+    Ok(())
+}
 fn create_private(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
     use std::io::Write;
     let mut o = fs::OpenOptions::new();
@@ -407,6 +417,24 @@ mod tests {
         );
         assert!(!d.join("identity.json").exists());
         fs::remove_dir(&d).unwrap();
+    }
+    #[test]
+    fn wsl_shared_visibility_is_an_explicit_notebook_only_flag() {
+        let d = tmp();
+        fs::create_dir_all(&d).unwrap();
+        let e = d.join("elf");
+        fs::write(&e, b"\x7fELFfixture").unwrap();
+        let id = d.join(".config/cbgpu-node/identity.json");
+        let policy = d.join("policy.json");
+        let mut p = executor_plan(&d, &e, &id, &policy).unwrap();
+        assert!(!p.text.contains("--wsl-shared-visibility"));
+        allow_wsl_shared(&mut p).unwrap();
+        assert!(p.text.contains(&format!(
+            "--notebooks \"{}\" --wsl-shared-visibility\nRestart=on-failure",
+            policy.display()
+        )));
+        assert!(allow_wsl_shared(&mut plan(&d, &e, &id).unwrap()).is_err());
+        fs::remove_dir_all(d).unwrap();
     }
     #[cfg(unix)]
     #[test]

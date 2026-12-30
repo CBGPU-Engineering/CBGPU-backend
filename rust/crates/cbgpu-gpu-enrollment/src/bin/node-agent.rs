@@ -198,6 +198,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
+    // Accepted only by the two notebook-mode commands; anything else fails as an unknown argument.
+    let wsl_shared = args.last().is_some_and(|s| s == "--wsl-shared-visibility")
+        && ((args.len() == 5 && args[0] == "run" && args[2] == "--notebooks")
+            || (matches!(args.len(), 4 | 5) && args[0] == "install-executor-user-service"));
+    if wsl_shared {
+        args.pop();
+    }
     let mut install_after_setup = false;
     let mut notebook_setup_policy: Option<std::path::PathBuf> = None;
     if args.first().is_some_and(|s| s == "setup") {
@@ -271,12 +278,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         private_read(Path::new(&args[1]))?;
         notebook_client::Policy::read(Path::new(&args[2]))?;
         let home = std::env::var_os("HOME").ok_or("Home unavailable")?;
-        let plan = installer::executor_plan(
+        let mut plan = installer::executor_plan(
             Path::new(&home),
             &std::env::current_exe()?,
             Path::new(&args[1]),
             Path::new(&args[2]),
         )?;
+        if wsl_shared {
+            installer::allow_wsl_shared(&mut plan)?;
+            println!(
+                "WSL shared visibility requested: notebooks on this host can reach every GPU; reservations are cooperative, not isolated."
+            );
+        }
         if args.len() == 4 {
             installer::apply(&plan, &installer::RealCommands)?;
             println!(
@@ -424,6 +437,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                             &node,
                             version,
                             notebook_key,
+                            wsl_shared,
                         )
                         .await
                         .is_err()

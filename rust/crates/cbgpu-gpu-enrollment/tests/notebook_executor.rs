@@ -20,6 +20,7 @@ struct Fake {
     calls: Mutex<Vec<String>>,
     lost: Mutex<bool>,
     processes: Mutex<Vec<executor::GpuProcess>>,
+    memory_mib: Mutex<u64>,
 }
 const IMAGE: &str = "registry.example/approved@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 fn spec() -> NotebookSpec {
@@ -49,6 +50,9 @@ impl Docker for Fake {
     }
     async fn gpu_processes(&self) -> executor::Result<Vec<executor::GpuProcess>> {
         Ok(self.processes.lock().unwrap().clone())
+    }
+    async fn gpu_memory_used_mib(&self, _: &str) -> executor::Result<u64> {
+        Ok(*self.memory_mib.lock().unwrap())
     }
     async fn request(
         &self,
@@ -128,6 +132,7 @@ fn fixture() -> (PathBuf, Arc<Fake>) {
             calls: Mutex::new(vec![]),
             lost: Mutex::new(false),
             processes: Mutex::new(vec![]),
+            memory_mib: Mutex::new(0),
         }),
     )
 }
@@ -314,5 +319,56 @@ async fn foreign_node_journal_and_stops_are_always_denied() {
     assert!(other.stop_all().await.is_err());
     assert!(d.calls.lock().unwrap()[before..].is_empty());
     e.stop(&s.job_id).await.unwrap();
+    std::fs::remove_dir_all(p).unwrap();
+}
+
+fn cuda_selection(d: &Fake) -> Option<String> {
+    d.container.lock().unwrap().as_ref().unwrap()["Config"]["Env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .find(|v| v.starts_with("CUDA_VISIBLE_DEVICES="))
+        .map(str::to_owned)
+}
+#[tokio::test]
+async fn wsl_shared_mode_selects_the_reserved_gpu_and_default_mode_is_unchanged() {
+    for shared in [false, true] {
+        let (p, d) = fixture();
+        let s = spec();
+        // Default mode must not start depending on the WSL-only memory signal.
+        *d.memory_mib.lock().unwrap() = if shared { 1215 } else { 20000 };
+        let mut e = Executor::open(d.clone(), &p, &s.node_id, IMAGE)
+            .unwrap()
+            .with_test_locks();
+        if shared {
+            e = e.with_wsl_shared_visibility();
+        }
+        e.start(&s, 110).await.unwrap();
+        assert_eq!(
+            cuda_selection(&d),
+            shared.then(|| format!("CUDA_VISIBLE_DEVICES={}", s.hardware_uuid))
+        );
+        std::fs::remove_dir_all(p).unwrap();
+    }
+}
+#[tokio::test]
+async fn wsl_shared_mode_refuses_a_gpu_held_by_an_invisible_windows_process() {
+    let (p, d) = fixture();
+    let s = spec();
+    *d.memory_mib.lock().unwrap() = 11477;
+    let e = Executor::open(d.clone(), &p, &s.node_id, IMAGE)
+        .unwrap()
+        .with_test_locks()
+        .with_wsl_shared_visibility();
+    assert_eq!(e.start(&s, 110).await.unwrap_err(), "GPU_BUSY");
+    assert!(d.container.lock().unwrap().is_none());
+    assert!(
+        d.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| c.starts_with("GET "))
+    );
     std::fs::remove_dir_all(p).unwrap();
 }
