@@ -203,14 +203,32 @@ pub fn executor_plan(
         );
     Ok(plan)
 }
+const WSL_FLAG: &str = "--wsl-shared-visibility";
+/// Parses the WSL opt-in: `None` for any other argument, `Some(Some(uuid))` when it offers one GPU.
+pub fn wsl_flag(arg: &str) -> Option<Option<String>> {
+    match arg.strip_prefix(WSL_FLAG)? {
+        "" => Some(None),
+        rest => rest
+            .strip_prefix('=')
+            .filter(|gpu| cbgpu_gpu_enrollment::valid_hardware_uuid(gpu))
+            .map(|gpu| Some(gpu.to_owned())),
+    }
+}
 /// Adds the explicit WSL opt-in to a notebook unit only.
-pub fn allow_wsl_shared(plan: &mut Plan) -> Result<()> {
+pub fn allow_wsl_shared(plan: &mut Plan, gpu: Option<&str>) -> Result<()> {
     if plan.service != "cbgpu-node-executor.service" {
         return Err("WSL shared visibility applies to notebook mode only".into());
     }
+    let flag = match gpu {
+        Some(gpu) => format!("{WSL_FLAG}={gpu}"),
+        None => WSL_FLAG.to_owned(),
+    };
+    if wsl_flag(&flag).is_none() {
+        return Err("Invalid GPU selection".into());
+    }
     plan.text = plan
         .text
-        .replacen("\nRestart=", " --wsl-shared-visibility\nRestart=", 1);
+        .replacen("\nRestart=", &format!(" {flag}\nRestart="), 1);
     Ok(())
 }
 fn create_private(path: &Path, bytes: &[u8], executable: bool) -> Result<()> {
@@ -428,12 +446,32 @@ mod tests {
         let policy = d.join("policy.json");
         let mut p = executor_plan(&d, &e, &id, &policy).unwrap();
         assert!(!p.text.contains("--wsl-shared-visibility"));
-        allow_wsl_shared(&mut p).unwrap();
+        allow_wsl_shared(&mut p, None).unwrap();
         assert!(p.text.contains(&format!(
             "--notebooks \"{}\" --wsl-shared-visibility\nRestart=on-failure",
             policy.display()
         )));
-        assert!(allow_wsl_shared(&mut plan(&d, &e, &id).unwrap()).is_err());
+        assert!(allow_wsl_shared(&mut plan(&d, &e, &id).unwrap(), None).is_err());
+        const GPU: &str = "GPU-11111111-2222-3333-4444-555555555555";
+        let mut one = executor_plan(&d, &e, &id, &policy).unwrap();
+        assert!(allow_wsl_shared(&mut one, Some("GPU-1 --other")).is_err());
+        allow_wsl_shared(&mut one, Some(GPU)).unwrap();
+        assert!(one.text.contains(&format!(
+            " --wsl-shared-visibility={GPU}\nRestart=on-failure"
+        )));
+        assert_eq!(wsl_flag("--wsl-shared-visibility"), Some(None));
+        assert_eq!(
+            wsl_flag(&format!("--wsl-shared-visibility={GPU}")),
+            Some(Some(GPU.to_owned()))
+        );
+        for bad in [
+            "--wsl-shared-visibility=",
+            "--wsl-shared-visibility=all",
+            "--wsl-shared-visibilityx",
+            "--notebooks",
+        ] {
+            assert_eq!(wsl_flag(bad), None);
+        }
         fs::remove_dir_all(d).unwrap();
     }
     #[cfg(unix)]

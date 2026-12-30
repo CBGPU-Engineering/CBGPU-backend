@@ -195,6 +195,11 @@ node-agent install-executor-user-service <identity> <policy> [--apply] --wsl-sha
 node-agent run <identity> --notebooks <policy> --wsl-shared-visibility
 ```
 
+To offer one GPU and keep the others for the host operator, name it:
+`--wsl-shared-visibility=GPU-<uuid>`. Only that GPU is reported to the registry and
+used for notebooks. A container that requests every GPU then no longer blocks it,
+provided its `CUDA_VISIBLE_DEVICES` lists full UUIDs of other GPUs only.
+
 The flag is refused on hosts without `/dev/dxg` and changes nothing when omitted.
 With it, the probe requires the reserved GPU to be visible and rejects GPUs outside
 the node inventory, and the notebook receives `CUDA_VISIBLE_DEVICES=<reserved UUID>`.

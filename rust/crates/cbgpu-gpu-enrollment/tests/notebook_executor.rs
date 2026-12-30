@@ -342,7 +342,7 @@ async fn wsl_shared_mode_selects_the_reserved_gpu_and_default_mode_is_unchanged(
             .unwrap()
             .with_test_locks();
         if shared {
-            e = e.with_wsl_shared_visibility();
+            e = e.with_wsl_shared_visibility(vec![]);
         }
         e.start(&s, 110).await.unwrap();
         assert_eq!(
@@ -360,7 +360,7 @@ async fn wsl_shared_mode_refuses_a_gpu_held_by_an_invisible_windows_process() {
     let e = Executor::open(d.clone(), &p, &s.node_id, IMAGE)
         .unwrap()
         .with_test_locks()
-        .with_wsl_shared_visibility();
+        .with_wsl_shared_visibility(vec![]);
     assert_eq!(e.start(&s, 110).await.unwrap_err(), "GPU_BUSY");
     assert!(d.container.lock().unwrap().is_none());
     assert!(
